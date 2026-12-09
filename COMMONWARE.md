@@ -22,7 +22,10 @@ and both accept and reject the same headers:
   skips headers with Tendermint's 1/3 trusting rule.
 - Headers without a proof are verified exactly as before.
 
-Multimmit proofs (`abci-multimmit`) are rejected for now.
+Proof version 1 is a block with its own finalization certificate. Version 3 is a block that
+simplex finalized through a descendant's certificate: it carries that certificate plus the light
+headers from the certified block down to the target, linked by parent digests. Multimmit proofs
+(`abci-multimmit`, version 2) are rejected for now.
 
 ## Changes
 
@@ -33,6 +36,12 @@ Multimmit proofs (`abci-multimmit`) are rejected for now.
   in `validate` / `verify`.
 - `node-wasm`: `NodeConfig.customNetworkId`, so the browser node can join a custom network (the
   devnet's chain id) with `Network.Private`.
+- `node/src/p2p/shrex/client.rs`: in wasm, 5 s (instead of 1 s) to open a stream and send a
+  request. Over WebTransport, opening a stream often takes longer than a second; giving up early
+  made browser nodes retry the same peer and sample slowly.
+
+For a ready-made page that runs this node and draws every sampled share, see the
+[explorer](https://github.com/celestiaorg/commonware-abci/tree/main/explorer) in commonware-abci.
 
 ## Run against a commonware-abci devnet
 
@@ -70,6 +79,7 @@ window.config.bootnodes = ["/ip4/127.0.0.1/udp/2121/quic-v1/webtransport/certhas
 window.config.usePersistentMemory = false
 ```
 
-Tested: `cargo test -p celestia-types` (all tests). The native node sampled 295 blocks of a live
-devnet, and the wasm node in Chrome connected over WebTransport and sampled 613 blocks, with no
-errors.
+Tested: `cargo test -p celestia-types` (all tests, including version-3 chain proofs and
+tampering cases). The native node sampled 295 blocks of a live devnet, and the wasm node in
+Chrome connected over WebTransport and sampled 613 blocks, with no errors. On a four-region Vultr
+devnet the browser node sampled thousands of blocks at 1 s block time with no failed samples.
