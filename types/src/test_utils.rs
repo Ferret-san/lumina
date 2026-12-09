@@ -833,6 +833,7 @@ fn generate_new(
             }),
         ),
         dah: dah.unwrap_or_else(|| DataAvailabilityHeader::from_eds(&ExtendedDataSquare::empty())),
+        commonware_proof: None,
     };
 
     hash_and_sign(&mut header, signing_key);
@@ -903,6 +904,7 @@ fn generate_next(
         },
         validator_set: current.validator_set.clone(),
         dah: dah.unwrap_or_else(|| DataAvailabilityHeader::from_eds(&ExtendedDataSquare::empty())),
+        commonware_proof: None,
     };
 
     hash_and_sign(&mut header, signing_key);

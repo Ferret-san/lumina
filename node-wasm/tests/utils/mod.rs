@@ -36,6 +36,7 @@ pub async fn spawn_connected_node(bootnodes: Vec<String>) -> NodeClient {
             identity_key: None,
             use_persistent_memory: false,
             custom_pruning_window_secs: None,
+            custom_network_id: None,
         })
         .await
         .unwrap();

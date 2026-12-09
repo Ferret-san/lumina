@@ -65,6 +65,12 @@ pub struct WasmNodeConfig {
     /// * If `use_persistent_memory == false`, default value is 0 seconds.
     #[wasm_bindgen(js_name = customPruningWindowSecs)]
     pub custom_pruning_window_secs: Option<u32>,
+
+    /// Network id to use with `Network.Private` (default: `"private"`), e.g. the chain id of a
+    /// custom devnet.
+    #[wasm_bindgen(js_name = customNetworkId, getter_with_clone)]
+    #[serde(default)]
+    pub custom_network_id: Option<String>,
 }
 
 /// `NodeClient` is responsible for steering [`NodeWorker`] by sending it commands and receiving
@@ -457,12 +463,18 @@ impl WasmNodeConfig {
             identity_key: None,
             use_persistent_memory: true,
             custom_pruning_window_secs: None,
+            custom_network_id: None,
         }
     }
 
     pub(crate) async fn into_node_builder(self) -> Result<NodeBuilder<WasmBlockstore, WasmStore>> {
-        let network = network::Network::from(self.network);
-        let network_id = network.id();
+        let network = match (self.network, &self.custom_network_id) {
+            (Network::Private, Some(id)) => network::Network::custom(id).map_err(|e| {
+                crate::error::Error::new(&format!("invalid custom network id: {e}"))
+            })?,
+            (network, _) => network::Network::from(network),
+        };
+        let network_id = network.id().to_owned();
 
         let mut builder = if self.use_persistent_memory {
             let store_name = format!("lumina-{network_id}");

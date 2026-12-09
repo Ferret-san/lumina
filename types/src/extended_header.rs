@@ -92,6 +92,13 @@ pub struct ExtendedHeader {
         wasm_bindgen(getter_with_clone)
     )]
     pub dah: DataAvailabilityHeader,
+    /// Commonware finality proof, for chains finalized by Commonware consensus
+    /// (commonware-abci) instead of Tendermint. See [`crate::commonware`].
+    #[cfg_attr(
+        all(feature = "wasm-bindgen", target_arch = "wasm32"),
+        wasm_bindgen(skip)
+    )]
+    pub commonware_proof: Option<Vec<u8>>,
 }
 
 impl Display for ExtendedHeader {
@@ -202,19 +209,30 @@ impl ExtendedHeader {
             )
         }
 
-        if self.commit.block_id.hash != self.header.hash() {
-            bail_validation!(
-                "commit block_id hash ({}) != header hash ({})",
-                self.commit.block_id.hash,
-                self.header.hash(),
-            )
-        }
+        if let Some(proof) = &self.commonware_proof {
+            // Commonware-finalized chain: the commit carries Commonware finalize signatures,
+            // bound to this header by the proof.
+            crate::commonware::verify_header(
+                &self.header,
+                &self.commit,
+                &self.validator_set,
+                proof,
+            )?;
+        } else {
+            if self.commit.block_id.hash != self.header.hash() {
+                bail_validation!(
+                    "commit block_id hash ({}) != header hash ({})",
+                    self.commit.block_id.hash,
+                    self.header.hash(),
+                )
+            }
 
-        self.validator_set.verify_commit_light(
-            &self.header.chain_id,
-            &self.header.height,
-            &self.commit,
-        )?;
+            self.validator_set.verify_commit_light(
+                &self.header.chain_id,
+                &self.header.height,
+                &self.commit,
+            )?;
+        }
 
         self.dah.validate_basic()?;
 
@@ -279,6 +297,10 @@ impl ExtendedHeader {
                     VERIFY_CLOCK_DRIFT
                 );
             }
+        }
+
+        if self.commonware_proof.is_some() || untrusted.commonware_proof.is_some() {
+            return crate::commonware::verify(self, untrusted);
         }
 
         // Optimization: If we are verifying an adjacent header we can avoid
@@ -589,6 +611,8 @@ impl TryFrom<RawExtendedHeader> for ExtendedHeader {
             commit,
             validator_set,
             dah,
+            commonware_proof: (!value.commonware_proof.is_empty())
+                .then_some(value.commonware_proof),
         };
 
         eh.validate()?;
@@ -604,6 +628,7 @@ impl From<ExtendedHeader> for RawExtendedHeader {
             commit: Some(value.commit.into()),
             validator_set: Some(value.validator_set.into()),
             dah: Some(value.dah.into()),
+            commonware_proof: value.commonware_proof.unwrap_or_default(),
         }
     }
 }
@@ -623,6 +648,12 @@ mod custom_serde {
         commit: Option<SerdeCommit>,
         validator_set: Option<ValidatorSet>,
         dah: Option<DataAvailabilityHeader>,
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            with = "tendermint_proto::serializers::bytes::base64string"
+        )]
+        commonware_proof: Vec<u8>,
     }
 
     #[derive(Deserialize, Serialize)]
@@ -642,6 +673,7 @@ mod custom_serde {
                 commit: value.commit.map(|commit| commit.into()),
                 validator_set: value.validator_set,
                 dah: value.dah,
+                commonware_proof: value.commonware_proof,
             }
         }
     }
@@ -653,6 +685,7 @@ mod custom_serde {
                 commit: value.commit.map(|commit| commit.into()),
                 validator_set: value.validator_set,
                 dah: value.dah,
+                commonware_proof: value.commonware_proof,
             }
         }
     }

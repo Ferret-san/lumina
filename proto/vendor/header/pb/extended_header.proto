@@ -11,6 +11,8 @@ message ExtendedHeader {
   tendermint.types.Commit commit = 2;
   tendermint.types.ValidatorSet validator_set = 3;
   celestia.core.v1.da.DataAvailabilityHeader dah = 4;
+  // Commonware finality proof (commonware-abci); empty for Tendermint chains.
+  bytes commonware_proof = 5;
 }
 
 // Generated with:

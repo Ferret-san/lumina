@@ -4,6 +4,7 @@
 pub mod any;
 pub mod blob;
 pub mod block;
+pub mod commonware;
 pub mod consts;
 mod data_availability_header;
 pub mod eds;
