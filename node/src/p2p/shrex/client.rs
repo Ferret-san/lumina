@@ -42,8 +42,17 @@ const SCHEDULE_PENDING_INTERVAL: Duration = Duration::from_millis(100);
 const STATUS_MAX_SIZE: usize = 16;
 const MAX_TRIES: usize = 5;
 
+// Opening a stream over WebTransport from a browser regularly takes longer than a second (the
+// stream reaches the server only with its first data); giving up at 1 s abandons streams that
+// were about to succeed and retries the same peer, so browser nodes wait longer.
+#[cfg(not(target_arch = "wasm32"))]
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(target_arch = "wasm32")]
+const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(target_arch = "wasm32"))]
 const SEND_REQ_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(target_arch = "wasm32")]
+const SEND_REQ_TIMEOUT: Duration = Duration::from_secs(5);
 const RECV_RESP_TIMEOUT: Duration = Duration::from_secs(10);
 
 type OngoingReqTaskResult = (u64, PeerId, Result<Vec<u8>, RequestError>);
