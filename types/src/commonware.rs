@@ -12,6 +12,8 @@
 //! ```text
 //! Proof  = version u8 (1) | height_offset i64 | epoch u64 | view u64 | parent_view u64
 //!          | header_len u32 | header
+//!        | version u8 (3) | height_offset i64 | epoch u64 | view u64 | parent_view u64
+//!          | n u32 | n x (len u32, header)    certified block first, the header's block last
 //! header = version u8 (2) | parent [32] | height u64 | timestamp_ms u64 | view u64
 //!          | proposer [32] | txs_digest [32] | body_digest [32]
 //!          | attested u64 | attestation: 0 | 1 height u64, len u32, app_hash
@@ -24,6 +26,11 @@
 //! `uvarint(len(ns)) | ns | uvarint(epoch) | uvarint(view) | uvarint(parent_view) | digest` with
 //! `ns = "_COMMONWARE_ABCI_SIMPLEX_" | chain_id | "_FINALIZE"`; a certificate needs signers holding
 //! more than 2/3 of the epoch's voting power.
+//!
+//! Version 3 (2 is the Multimmit proof kind) proves a block that simplex finalized through a
+//! descendant's certificate: its own finalize votes never reached a quorum, so no certificate for
+//! it exists. Each header's parent digest is the sha256 of the next, so the certificate finalizes
+//! the whole chain down to the header's block.
 
 use std::collections::HashSet;
 
@@ -40,6 +47,9 @@ use crate::extended_header::{ExtendedHeader, ValidatorSet};
 
 /// Version of [`Proof`].
 pub const PROOF_VERSION: u8 = 1;
+/// Version of [`Proof`] carrying a chain of headers from a certified descendant.
+pub const PROOF_VERSION_CHAIN: u8 = 3;
+const MAX_CHAIN: u32 = 256;
 /// Version of the light header inside a proof.
 pub const LIGHT_HEADER_VERSION: u8 = 2;
 /// First byte of a Multimmit proof (`abci-multimmit`); not supported yet.
@@ -61,10 +71,15 @@ pub struct Proof {
     pub view: u64,
     /// Parent view of the certificate.
     pub parent_view: u64,
-    /// The certified light header.
+    /// Light header of the block the Tendermint-shaped header describes.
     pub header: LightHeader,
-    /// Encoded light header; its sha256 is the certified block digest.
+    /// Its encoding; its sha256 is the block digest (the commit's block id).
     pub header_bytes: Vec<u8>,
+    /// The light header the certificate signs: `header` itself (version 1) or a descendant in
+    /// the same epoch (version 3), linked to it by parent digests.
+    pub certified: LightHeader,
+    /// Its encoding.
+    pub certified_bytes: Vec<u8>,
 }
 
 /// The part of a simplex block light clients need.
@@ -205,29 +220,64 @@ impl Proof {
     pub fn parse(b: &[u8]) -> Result<Proof> {
         let mut r = Reader { b };
         let version = r.u8()?;
-        if version != PROOF_VERSION {
+        if version != PROOF_VERSION && version != PROOF_VERSION_CHAIN {
             bail_validation!("commonware: unsupported proof version {version}");
         }
         let height_offset = r.u64()? as i64;
         let epoch = r.u64()?;
         let view = r.u64()?;
         let parent_view = r.u64()?;
-        let header_bytes = r.bytes(1 << 24)?.to_vec();
+        let n = if version == PROOF_VERSION_CHAIN {
+            let n = r.u32()?;
+            if !(2..=MAX_CHAIN + 1).contains(&n) {
+                bail_validation!("commonware: bad header chain length {n}");
+            }
+            n
+        } else {
+            1
+        };
+        let mut raw = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            raw.push(r.bytes(1 << 24)?.to_vec());
+        }
         r.done()?;
-        let header = LightHeader::parse(&header_bytes)?;
+        let mut prev: Option<LightHeader> = None;
+        for (i, hb) in raw.iter().enumerate() {
+            let h = LightHeader::parse(hb)?;
+            if let Some(p) = &prev {
+                let d: [u8; 32] = Sha256::digest(hb).into();
+                if p.parent != d || p.height != h.height + 1 {
+                    bail_validation!("commonware: header chain broken at {i}");
+                }
+            }
+            prev = Some(h);
+        }
+        let header_bytes = raw.pop().expect("n >= 1");
+        let certified_bytes = if raw.is_empty() {
+            header_bytes.clone()
+        } else {
+            raw.swap_remove(0)
+        };
         Ok(Proof {
             height_offset,
             epoch,
             view,
             parent_view,
-            header,
+            header: LightHeader::parse(&header_bytes)?,
             header_bytes,
+            certified: LightHeader::parse(&certified_bytes)?,
+            certified_bytes,
         })
     }
 
-    /// The certified block digest.
+    /// Digest of the header's block.
     pub fn digest(&self) -> [u8; 32] {
         Sha256::digest(&self.header_bytes).into()
+    }
+
+    /// Digest the finalization certificate signs.
+    pub fn certified_digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.certified_bytes).into()
     }
 
     /// The ABCI (Tendermint) height of the block.
@@ -252,7 +302,7 @@ impl Proof {
         put_uvarint(&mut msg, self.epoch);
         put_uvarint(&mut msg, self.view);
         put_uvarint(&mut msg, self.parent_view);
-        msg.extend_from_slice(&self.digest());
+        msg.extend_from_slice(&self.certified_digest());
         signed_payload(ns.as_bytes(), &msg)
     }
 }
@@ -468,10 +518,10 @@ pub fn verify_header(
             p.abci_height()
         );
     }
-    if h.view != p.view {
+    if p.certified.view != p.view {
         bail_validation!(
-            "commonware: block view {}, certificate view {}",
-            h.view,
+            "commonware: certified block view {}, certificate view {}",
+            p.certified.view,
             p.view
         );
     }
@@ -796,6 +846,88 @@ mod tests {
             with_proof(h, |p| p[0] = MULTIMMIT_PROOF_KIND)
                 .validate()
                 .is_err()
+        );
+    }
+
+    fn chain_proof(cert: &Proof, headers: &[&[u8]]) -> Vec<u8> {
+        let mut b = vec![PROOF_VERSION_CHAIN];
+        b.extend_from_slice(&cert.height_offset.to_be_bytes());
+        b.extend_from_slice(&cert.epoch.to_be_bytes());
+        b.extend_from_slice(&cert.view.to_be_bytes());
+        b.extend_from_slice(&cert.parent_view.to_be_bytes());
+        b.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        for h in headers {
+            b.extend_from_slice(&(h.len() as u32).to_be_bytes());
+            b.extend_from_slice(h);
+        }
+        b
+    }
+
+    #[test]
+    fn chain_proof_for_implicitly_finalized_block() {
+        let hs = fixture();
+        let parse =
+            |eh: &ExtendedHeader| Proof::parse(eh.commonware_proof.as_ref().unwrap()).unwrap();
+        let i = (5..hs.len() - 2)
+            .find(|&i| {
+                parse(&hs[i]).epoch == parse(&hs[i + 2]).epoch
+                    && parse(&hs[i]).header.transition.is_none()
+            })
+            .unwrap();
+        let (p0, p1, p2) = (parse(&hs[i]), parse(&hs[i + 1]), parse(&hs[i + 2]));
+        let build = |cert: &ExtendedHeader, proof: Vec<u8>| {
+            let mut eh = hs[i].clone();
+            eh.commit.signatures = cert.commit.signatures.clone();
+            eh.commonware_proof = Some(proof);
+            eh
+        };
+        let one = build(
+            &hs[i + 1],
+            chain_proof(&p1, &[&p1.header_bytes, &p0.header_bytes]),
+        );
+        one.validate().unwrap();
+        let two = build(
+            &hs[i + 2],
+            chain_proof(&p2, &[&p2.header_bytes, &p1.header_bytes, &p0.header_bytes]),
+        );
+        two.validate().unwrap();
+        hs[i - 1].verify(&two).unwrap();
+        two.verify(&hs[i + 1]).unwrap();
+
+        let bad = |cert: &ExtendedHeader, proof: Vec<u8>| build(cert, proof).validate().is_err();
+        assert!(
+            bad(
+                &hs[i + 2],
+                chain_proof(&p2, &[&p2.header_bytes, &p0.header_bytes])
+            ),
+            "missing link"
+        );
+        assert!(
+            bad(
+                &hs[i + 1],
+                chain_proof(&p1, &[&p0.header_bytes, &p1.header_bytes])
+            ),
+            "reversed"
+        );
+        assert!(
+            bad(
+                &hs[i + 1],
+                chain_proof(&p2, &[&p1.header_bytes, &p0.header_bytes])
+            ),
+            "wrong certificate"
+        );
+        assert!(
+            bad(
+                &hs[i + 2],
+                chain_proof(&p2, &[&p2.header_bytes, &p1.header_bytes])
+            ),
+            "another block"
+        );
+        let mut forged = p0.header_bytes.clone();
+        forged[1 + 32 + 8 + 7] ^= 1;
+        assert!(
+            bad(&hs[i + 1], chain_proof(&p1, &[&p1.header_bytes, &forged])),
+            "forged target"
         );
     }
 
